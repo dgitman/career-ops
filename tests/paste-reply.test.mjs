@@ -250,8 +250,15 @@ console.log('9. concurrent runs lose no entry and crash no writer (#4920)');
   const arr = JSON.parse(readFileSync(candidates, 'utf8'));
   check(`all ${N} concurrently pasted replies survive`, arr.length === N, `kept=${arr.length} of ${N}`);
   const actual = new Set(arr.map((c) => c.subject));
-  const complete = actual.size === N && Array.from({ length: N }, (_, i) => `reply-${i}`).every((s) => actual.has(s));
-  check('no reply is duplicated or missing', complete, `actual=${[...actual].sort().join(', ')}`);
+  // Name the lost reply, not the 19 that survived. When every writer exits 0
+  // and an entry is still gone, two writers were inside the lock at once
+  // (lib/dir-lock.mjs reclaiming a live lock), not a crash or a timeout, and
+  // which append vanished is the only lead left. A sorted list of survivors
+  // made the reader diff it by hand.
+  const missing = Array.from({ length: N }, (_, i) => `reply-${i}`).filter((s) => !actual.has(s));
+  const duplicated = arr.length - actual.size;
+  check('no reply is duplicated or missing', missing.length === 0 && duplicated === 0,
+    `missing=[${missing.join(', ')}] duplicated=${duplicated}`);
 
   const leftovers = readdirSync(dir).filter((f) => f.endsWith('.tmp') || f.endsWith('.lock'));
   check('no temp file or lock directory is left behind', leftovers.length === 0, leftovers.join(', '));

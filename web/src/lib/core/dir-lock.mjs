@@ -206,6 +206,22 @@ export function sameLockDirectory(left, right) {
     && (left.ino !== 0 || left.birthtimeMs === right.birthtimeMs);
 }
 
+// Whether two readLockOwner() results saw the same holder: both reads
+// conclusive, and the same token and pid (both absent for an ownerless
+// directory). The stamp is what tells a lock from one recreated at the same
+// inode, which sameLockDirectory cannot. A read that could not look is no
+// evidence of sameness, so it never licenses a delete.
+/**
+ * @param {{inspected: boolean, owner: any} | null} left
+ * @param {{inspected: boolean, owner: any} | null} right
+ * @returns {boolean}
+ */
+function sameLockStamp(left, right) {
+  if (!left?.inspected || !right?.inspected) return false;
+  return left.owner?.token === right.owner?.token
+    && left.owner?.pid === right.owner?.pid;
+}
+
 // mkdir's "someone else already has this" answer is NOT portable. POSIX gives
 // EEXIST; Windows gives EEXIST *sometimes* and EPERM/EACCES when the target is
 // mid-flight — being created, or being removed, by another process at that
@@ -632,9 +648,22 @@ function attemptDirLock(lockDir, state, options) {
         // So the identity of the judged directory is carried to the rm and
         // rechecked. A path that changed underneath us is left alone; we go
         // back and compete for it normally.
+        //
+        // The stamp is carried too, because the inode alone cannot tell the
+        // judged lock from its replacement on a filesystem that hands a
+        // directory recreated at once the same inode number (ext4 does, every
+        // time). That is the race the gap above opens: the verdict reads the
+        // holder's stamp, this caller is descheduled, the holder releases and
+        // exits, a third process recreates and stamps the lock, and the pid
+        // check that resumes finds the OLD pid dead. STALE, the same dev:ino,
+        // and the live lock was deleted with both processes inside the
+        // critical section and no error anywhere: one of 20 concurrent
+        // paste-reply.mjs appends lost on an Ubuntu CI runner (kept=19 of 20).
         const judged = statOrNull(lockDir);
+        const judgedStamp = judged ? readLockOwner(lockDir) : null;
         if (judged && lockRecoveryVerdict(lockDir, staleMs) === RECOVER_STALE
-          && sameLockDirectory(judged, statOrNull(lockDir) ?? {})) {
+          && sameLockDirectory(judged, statOrNull(lockDir) ?? {})
+          && sameLockStamp(judgedStamp, readLockOwner(lockDir))) {
           if (rmLockArtifactSync(lockDir)) {
             state.staleRecovered = true;
             return PASS_RECLAIMED; // retry acquisition immediately, still holding the guard's decision
